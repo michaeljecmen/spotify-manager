@@ -27,7 +27,7 @@ def create_monthly_playlist(config: dict) -> None:
     n = config["MONTHLY_RECAP"]["NUMBER_OF_SONGS"]
 
     # get top N songs days by listen count
-    top_tracks_uris = get_top_n_song_uris_for_previous_month(config, n)
+    top_tracks_uris = get_top_n_song_uris_for_previous_month(spotify, n)
 
     # now create the playlist
     playlist_name = create_empty_playlist(config, spotify, n)
@@ -64,10 +64,10 @@ def create_empty_playlist(config: dict, spotify: Spotify, n: int) -> str:
     return playlist_name
 
 
-def get_top_n_song_uris_for_previous_month(config: dict, n: int) -> List[str]:
+def get_top_n_song_uris_for_previous_month(spotify: Spotify, n: int) -> List[str]:
     # TODO support for n > limit = 50
     uris = []
-    top_n_tracks = get_top_tracks_for_user(config, n)
+    top_n_tracks = get_top_tracks_for_user(spotify, n)
     for track in top_n_tracks:
         debug_print("album:", track['album']['name'])
         debug_print("name:", track['name'])
