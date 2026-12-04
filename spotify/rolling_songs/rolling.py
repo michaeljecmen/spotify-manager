@@ -6,10 +6,12 @@ from pathlib import Path
 from spotify.rolling_songs.log import append_to_log
 
 from util.spotify import get_spotify, get_spotify_playlist_object
-from util.date import get_date, is_ts_before_yesterday
+import datetime
+
+from util.date import get_date
 from util.config import read_config, get_absolute_spotify_repo_path
 from util.gmail import debug_print_and_email_message, email_error
-from util.lastfm import get_lastfm
+from util.playlog import record_recent_plays, PlayCounter
 from util.debug import debug_print
 from util.playlist import add_tracks_in_batches, get_all_track_uris, is_max_change_count_error, rotate_playlist
 
@@ -18,10 +20,9 @@ def create_data_dir_if_dne(config): # TODO have the daily email dump the filesiz
     if not os.path.exists(data_dir_path):
         os.makedirs(data_dir_path)
 
-def authenticate_services(config):
-    spotify = get_spotify(config)
-    lastfm = get_lastfm(config)
-    return spotify, lastfm
+# tracks stored before the move off last.fm hold last.fm totals, which
+# the spotify play log can't be compared against
+PLAYCOUNT_SOURCE = "spotify-play-log"
 
 # given a playlist, returns the full tracklist as a dict of uri->{name artists album}
 def fetch_full_tracklist(spotify, playlist):
@@ -122,11 +123,16 @@ def add_tracks_to_log_playlist(config, spotify, log_playlist_id, new_tracks):
         already_added = set(get_all_track_uris(spotify, new_playlist_id))
         add_tracks_in_batches(spotify, new_playlist_id, [ uri for uri in track_uris if uri not in already_added ])
 
+# plays from the start of yesterday onward don't count toward a new track's
+# starting playcount (plays on the day the track was added count towards pc)
+def get_yesterday_cutoff_ts():
+    return (datetime.datetime.today() - datetime.timedelta(days=1)).timestamp()
+
 # for each new track, get number of plays at present and store.
 # for each track which was removed from tracklist, get number of plays
 # at present and deduct plays when added to get plays since added.
 # returns updated tracklist, removed tracks as a pair
-def update_tracklist(new_tracklist, tracklist, lastfm):
+def update_tracklist(new_tracklist, tracklist, plays):
     # separate new tracks and kept tracks
     news = []
     kept = []
@@ -135,6 +141,10 @@ def update_tracklist(new_tracklist, tracklist, lastfm):
         if existing_track is None:
             news.append(new_track)
         else:
+            if existing_track.get("playcount_source") != PLAYCOUNT_SOURCE:
+                # rebase a last.fm-era track onto the play log
+                existing_track["playcount"] = plays.count(existing_track, get_yesterday_cutoff_ts())
+                existing_track["playcount_source"] = PLAYCOUNT_SOURCE
             kept.append(existing_track)
 
     # now repeat in reverse to find removed tracks
@@ -149,16 +159,17 @@ def update_tracklist(new_tracklist, tracklist, lastfm):
 
     # go through olds, update playcounts and timestamp out
     for track in removed:
-        scrobs = lastfm.get_track_scrobbles(track["artists"][0], track["name"])
-        track["playcount"] = len(scrobs) - track["playcount"]
+        # a last.fm-era track: count every logged play since the log began
+        start = track["playcount"] if track.get("playcount_source") == PLAYCOUNT_SOURCE else 0
+        track["playcount"] = max(plays.count(track) - start, 0)
+        track.pop("playcount_source", None)
         message += "[-] " + track["name"] + " by " + str(track["artists"]) + ", " + str(track["playcount"]) + " plays since added\n"
 
     # go through news, set playcounts and timestamp in, and append to kept
     for track in news:
-        scrobs = lastfm.get_track_scrobbles(track["artists"][0], track["name"])
-
         # only track plays before yesterday (plays on day the track was added count towards pc)
-        track["playcount"] = len([s for s in scrobs if is_ts_before_yesterday(int(s.timestamp)) ])
+        track["playcount"] = plays.count(track, get_yesterday_cutoff_ts())
+        track["playcount_source"] = PLAYCOUNT_SOURCE
         kept.append(track)
         message += "[+] " + track["name"] + " by " + str(track["artists"]) + '\n'
 
@@ -200,7 +211,11 @@ def write_tracklist_file(config, tracklist):
         json.dump(tracklist, tfile, indent=4)
 
 def update_rolling_data_and_playlist(config):
-    spotify, lastfm = authenticate_services(config)
+    spotify = get_spotify(config)
+
+    # catch the latest plays before counting
+    record_recent_plays(spotify)
+    plays = PlayCounter()
 
     # get current tracks and compare to previously stored tracks
     tracklist, log_tracklist, log_playlist_id = get_rolling_tracklist(config, spotify)
@@ -209,7 +224,7 @@ def update_rolling_data_and_playlist(config):
     previous_tracklist = load_previous_tracklist(config)
 
     # get diff and update playcounts for new and removed songs
-    tracklist, removed, added, message = update_tracklist(tracklist, previous_tracklist, lastfm)
+    tracklist, removed, added, message = update_tracklist(tracklist, previous_tracklist, plays)
 
     # if a song makes it on the rolling playlist more than once, do not add it after the first time
     # in other words, do not add songs to the log playlist that are already on it
